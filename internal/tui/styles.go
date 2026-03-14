@@ -102,6 +102,41 @@ var (
 	// Muted text style (for truncation messages etc)
 	mutedStyle = lipgloss.NewStyle().
 			Foreground(mutedColor)
+
+	// Narrative pane border (same base as stream, distinguished by focus color)
+	narrativeBorderStyle = lipgloss.NewStyle().
+				Border(lipgloss.RoundedBorder()).
+				BorderForeground(mutedColor).
+				Padding(0, 1)
+
+	// Activity pane border
+	activityBorderStyle = lipgloss.NewStyle().
+				Border(lipgloss.RoundedBorder()).
+				BorderForeground(mutedColor).
+				Padding(0, 1)
+
+	// Search highlight styles
+	searchMatchStyle = lipgloss.NewStyle().
+				Background(lipgloss.Color("#374151"))
+
+	searchCurrentMatchStyle = lipgloss.NewStyle().
+				Background(lipgloss.Color("#92400E")).
+				Foreground(lipgloss.Color("#FEF3C7"))
+
+	// Search input bar style
+	searchBarStyle = lipgloss.NewStyle().
+			Foreground(warningColor).
+			Bold(true)
+
+	// Bookmark gutter marker
+	bookmarkGutterStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("#F59E0B")).
+				Bold(true)
+
+	// Pane label styles
+	paneLabelStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#9CA3AF")).
+			Bold(true)
 )
 
 // Helper to truncate strings

@@ -5,7 +5,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/bubbles/viewport"
-	"github.com/phiat/claude-esp/internal/parser"
+	"github.com/kwhittenberger/claude-esp-plus/internal/parser"
 )
 
 const (
@@ -14,6 +14,24 @@ const (
 	// MaxLinesPerItem is the maximum lines to display per stream item
 	MaxLinesPerItem = 50
 )
+
+// StreamFilter determines which items a StreamView accepts
+type StreamFilter func(parser.StreamItem) bool
+
+// NarrativeFilter accepts only text items (Claude's explanations/summaries)
+func NarrativeFilter(item parser.StreamItem) bool {
+	return item.Type == parser.TypeText
+}
+
+// ActivityFilter accepts thinking, tool_input, and tool_output items
+func ActivityFilter(item parser.StreamItem) bool {
+	return item.Type != parser.TypeText
+}
+
+// AllFilter accepts all items (used in single-pane mode)
+func AllFilter(_ parser.StreamItem) bool {
+	return true
+}
 
 // StreamView displays the stacked stream of items
 type StreamView struct {
@@ -24,8 +42,9 @@ type StreamView struct {
 	height      int
 	autoScroll  bool
 	maxLines    int // max lines per item
+	filterFn    StreamFilter
 
-	// Filters
+	// Type-level toggles (only apply in activity/all modes)
 	showThinking   bool
 	showToolInput  bool
 	showToolOutput bool
@@ -33,10 +52,23 @@ type StreamView struct {
 
 	// Session/Agent filter (from tree)
 	enabledFilters []EnabledFilter
+
+	// Search state
+	searchMode    bool
+	searchQuery   string
+	searchMatches []int // indices into filtered items that match
+	searchCursor  int   // which match is currently focused
+
+	// Bookmark state
+	bookmarks map[int]bool // indices into items that are bookmarked
+
+	// Glamour rendering (for narrative pane)
+	useGlamour bool
+	glamourFn  func(string, int) string // optional markdown renderer
 }
 
-// NewStreamView creates a new stream view
-func NewStreamView() *StreamView {
+// NewStreamView creates a new stream view with a filter function
+func NewStreamView(filter StreamFilter) *StreamView {
 	vp := viewport.New(80, 20)
 	return &StreamView{
 		viewport:       vp,
@@ -44,12 +76,21 @@ func NewStreamView() *StreamView {
 		seenToolIDs:    make(map[string]bool),
 		autoScroll:     true,
 		maxLines:       MaxLinesPerItem,
+		filterFn:       filter,
 		showThinking:   true,
 		showToolInput:  true,
 		showToolOutput: true,
-		showText:       false, // hide main text by default
+		showText:       true,
 		enabledFilters: []EnabledFilter{},
+		bookmarks:      make(map[int]bool),
 	}
+}
+
+// SetGlamourRenderer sets an optional markdown rendering function
+func (s *StreamView) SetGlamourRenderer(fn func(string, int) string) {
+	s.glamourFn = fn
+	s.useGlamour = fn != nil
+	s.updateContent()
 }
 
 // SetSize updates dimensions
@@ -63,6 +104,11 @@ func (s *StreamView) SetSize(width, height int) {
 
 // AddItem adds a new item to the stream
 func (s *StreamView) AddItem(item parser.StreamItem) {
+	// Only accept items that pass the stream-level filter
+	if s.filterFn != nil && !s.filterFn(item) {
+		return
+	}
+
 	// Deduplicate tool input/output by ToolID
 	if item.ToolID != "" {
 		if s.seenToolIDs[item.ToolID] {
@@ -139,37 +185,215 @@ func (s *StreamView) IsAutoScrollEnabled() bool {
 	return s.autoScroll
 }
 
+// --- Search ---
+
+// EnterSearch activates search mode
+func (s *StreamView) EnterSearch() {
+	s.searchMode = true
+	s.searchQuery = ""
+	s.searchMatches = nil
+	s.searchCursor = 0
+}
+
+// ExitSearch deactivates search mode
+func (s *StreamView) ExitSearch() {
+	s.searchMode = false
+	s.searchQuery = ""
+	s.searchMatches = nil
+	s.searchCursor = 0
+	s.updateContent()
+}
+
+// IsSearchMode returns whether search is active
+func (s *StreamView) IsSearchMode() bool {
+	return s.searchMode
+}
+
+// SearchQuery returns the current search query
+func (s *StreamView) SearchQuery() string {
+	return s.searchQuery
+}
+
+// SetSearchQuery updates the search string and recomputes matches
+func (s *StreamView) SetSearchQuery(q string) {
+	s.searchQuery = q
+	s.recomputeSearchMatches()
+	s.updateContent()
+}
+
+// SearchMatchCount returns the number of matches
+func (s *StreamView) SearchMatchCount() int {
+	return len(s.searchMatches)
+}
+
+// SearchCursorPos returns the current match index (0-based)
+func (s *StreamView) SearchCursorPos() int {
+	return s.searchCursor
+}
+
+// NextMatch jumps to the next search match
+func (s *StreamView) NextMatch() {
+	if len(s.searchMatches) == 0 {
+		return
+	}
+	s.searchCursor = (s.searchCursor + 1) % len(s.searchMatches)
+	s.updateContent()
+}
+
+// PrevMatch jumps to the previous search match
+func (s *StreamView) PrevMatch() {
+	if len(s.searchMatches) == 0 {
+		return
+	}
+	s.searchCursor = (s.searchCursor - 1 + len(s.searchMatches)) % len(s.searchMatches)
+	s.updateContent()
+}
+
+func (s *StreamView) recomputeSearchMatches() {
+	s.searchMatches = nil
+	s.searchCursor = 0
+	if s.searchQuery == "" {
+		return
+	}
+	query := strings.ToLower(s.searchQuery)
+	for i, item := range s.items {
+		if !s.isItemVisible(item) {
+			continue
+		}
+		if strings.Contains(strings.ToLower(item.Content), query) ||
+			strings.Contains(strings.ToLower(item.ToolName), query) ||
+			strings.Contains(strings.ToLower(item.AgentName), query) {
+			s.searchMatches = append(s.searchMatches, i)
+		}
+	}
+}
+
+// --- Bookmarks ---
+
+// ToggleBookmark toggles a bookmark on the item at the given index
+func (s *StreamView) ToggleBookmark(itemIndex int) {
+	if itemIndex < 0 || itemIndex >= len(s.items) {
+		return
+	}
+	if s.bookmarks[itemIndex] {
+		delete(s.bookmarks, itemIndex)
+	} else {
+		s.bookmarks[itemIndex] = true
+	}
+	s.updateContent()
+}
+
+// GetBookmarks returns sorted list of bookmarked item indices
+func (s *StreamView) GetBookmarks() []int {
+	var result []int
+	for idx := range s.bookmarks {
+		result = append(result, idx)
+	}
+	// Simple insertion sort (bookmarks are typically few)
+	for i := 1; i < len(result); i++ {
+		for j := i; j > 0 && result[j] < result[j-1]; j-- {
+			result[j], result[j-1] = result[j-1], result[j]
+		}
+	}
+	return result
+}
+
+// HasBookmarks returns whether any bookmarks exist
+func (s *StreamView) HasBookmarks() bool {
+	return len(s.bookmarks) > 0
+}
+
+// ItemCount returns the number of items in this stream
+func (s *StreamView) ItemCount() int {
+	return len(s.items)
+}
+
+// GetVisibleItemIndex returns the item index for the nth visible item
+func (s *StreamView) GetVisibleItemIndex(visibleIdx int) int {
+	count := 0
+	for i, item := range s.items {
+		if s.isItemVisible(item) {
+			if count == visibleIdx {
+				return i
+			}
+			count++
+		}
+	}
+	return -1
+}
+
+// --- Rendering ---
+
+func (s *StreamView) isItemVisible(item parser.StreamItem) bool {
+	// Check session/agent filter
+	if !s.isItemEnabled(item) {
+		return false
+	}
+
+	// Check type-level toggles
+	switch item.Type {
+	case parser.TypeThinking:
+		if !s.showThinking {
+			return false
+		}
+	case parser.TypeToolInput:
+		if !s.showToolInput {
+			return false
+		}
+	case parser.TypeToolOutput:
+		if !s.showToolOutput {
+			return false
+		}
+	case parser.TypeText:
+		if !s.showText {
+			return false
+		}
+	}
+
+	return true
+}
+
 func (s *StreamView) updateContent() {
 	var b strings.Builder
 	contentWidth := s.width - 4 // account for borders and padding
 
-	for _, item := range s.items {
-		// Check session/agent filter
-		if !s.isItemEnabled(item) {
+	searchActive := s.searchMode && s.searchQuery != ""
+	currentMatchIdx := -1
+	if searchActive && len(s.searchMatches) > 0 {
+		currentMatchIdx = s.searchMatches[s.searchCursor]
+	}
+
+	for i, item := range s.items {
+		if !s.isItemVisible(item) {
 			continue
 		}
 
-		// Check type filter
-		switch item.Type {
-		case parser.TypeThinking:
-			if !s.showThinking {
-				continue
-			}
-		case parser.TypeToolInput:
-			if !s.showToolInput {
-				continue
-			}
-		case parser.TypeToolOutput:
-			if !s.showToolOutput {
-				continue
-			}
-		case parser.TypeText:
-			if !s.showText {
-				continue
+		// Bookmark gutter
+		if s.bookmarks[i] {
+			b.WriteString(bookmarkGutterStyle.Render("▎"))
+		}
+
+		// Check if this item is the current search match
+		isCurrentMatch := searchActive && i == currentMatchIdx
+		isAnyMatch := false
+		if searchActive {
+			for _, mi := range s.searchMatches {
+				if mi == i {
+					isAnyMatch = true
+					break
+				}
 			}
 		}
 
-		b.WriteString(s.renderItem(item, contentWidth))
+		rendered := s.renderItem(item, contentWidth)
+
+		if isCurrentMatch {
+			rendered = searchCurrentMatchStyle.Render(rendered)
+		} else if isAnyMatch {
+			rendered = searchMatchStyle.Render(rendered)
+		}
+
+		b.WriteString(rendered)
 		b.WriteString("\n")
 	}
 
@@ -223,7 +447,13 @@ func (s *StreamView) renderItem(item parser.StreamItem, width int) string {
 	case parser.TypeText:
 		header := textStyle.Render(textIcon + " Response")
 		b.WriteString(fmt.Sprintf("%s%s%s\n", agentName, sep, header))
-		content := s.truncateContent(item.Content, width)
+		content := item.Content
+		// Use glamour rendering if available
+		if s.useGlamour && s.glamourFn != nil {
+			content = s.glamourFn(content, width)
+		} else {
+			content = s.truncateContent(content, width)
+		}
 		b.WriteString(content)
 	}
 

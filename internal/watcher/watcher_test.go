@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
-	"github.com/phiat/claude-esp/internal/parser"
+	"github.com/kwhittenberger/claude-esp-plus/internal/parser"
 )
 
 func TestIsMainSessionFile(t *testing.T) {

@@ -8,8 +8,8 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
-	"github.com/phiat/claude-esp/internal/parser"
-	"github.com/phiat/claude-esp/internal/watcher"
+	"github.com/kwhittenberger/claude-esp-plus/internal/parser"
+	"github.com/kwhittenberger/claude-esp-plus/internal/watcher"
 )
 
 // Focus indicates which pane has focus
@@ -17,22 +17,38 @@ type Focus int
 
 const (
 	FocusTree Focus = iota
-	FocusStream
+	FocusNarrative
+	FocusActivity
+)
+
+// LayoutMode controls single vs split stream display
+type LayoutMode int
+
+const (
+	LayoutSplit  LayoutMode = iota // Narrative + Activity (default)
+	LayoutSingle                   // Single combined stream (legacy)
 )
 
 // Model is the main TUI model
 type Model struct {
-	tree         *TreeView
-	stream       *StreamView
-	watcher      *watcher.Watcher
+	tree      *TreeView
+	narrative *StreamView // text items only
+	activity  *StreamView // thinking + tool_input + tool_output
+	combined  *StreamView // all items (single-pane mode)
+	watcher   *watcher.Watcher
+
 	focus        Focus
+	layout       LayoutMode
 	showTree     bool
+	fullscreen   bool // focused pane maximized
 	width        int
 	height       int
 	treeWidth    int
+	splitRatio   float64 // narrative gets this fraction of stream space (0.0-1.0)
 	sessionID    string
 	skipHistory  bool
 	pollInterval time.Duration
+	enableGlamour bool
 	err          error
 	quitting     bool
 }
@@ -41,14 +57,28 @@ type Model struct {
 func NewModel(sessionID string, skipHistory bool, pollInterval time.Duration) *Model {
 	return &Model{
 		tree:         NewTreeView(),
-		stream:       NewStreamView(),
-		focus:        FocusStream,
+		narrative:    NewStreamView(NarrativeFilter),
+		activity:     NewStreamView(ActivityFilter),
+		combined:     NewStreamView(AllFilter),
+		focus:        FocusNarrative,
+		layout:       LayoutSplit,
 		showTree:     true,
 		treeWidth:    25,
+		splitRatio:   0.4, // 40% narrative, 60% activity
 		sessionID:    sessionID,
 		skipHistory:  skipHistory,
 		pollInterval: pollInterval,
 	}
+}
+
+// SetLayout sets the layout mode
+func (m *Model) SetLayout(layout LayoutMode) {
+	m.layout = layout
+}
+
+// SetGlamour enables/disables glamour markdown rendering
+func (m *Model) SetGlamour(enabled bool) {
+	m.enableGlamour = enabled
 }
 
 // Messages
@@ -64,6 +94,11 @@ type (
 
 // Init initializes the model
 func (m *Model) Init() tea.Cmd {
+	// Set up glamour rendering on the narrative pane if enabled
+	if m.enableGlamour {
+		m.narrative.SetGlamourRenderer(NewGlamourRenderer())
+	}
+
 	return tea.Batch(
 		m.initWatcher(),
 		m.tick(),
@@ -125,16 +160,24 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.updateActivityStatus()
 
 	case streamItemMsg:
-		m.stream.AddItem(parser.StreamItem(msg))
-		m.stream.SetEnabledFilters(m.tree.GetEnabledFilters())
+		item := parser.StreamItem(msg)
+		// Route item to the appropriate stream views
+		m.narrative.AddItem(item)
+		m.activity.AddItem(item)
+		m.combined.AddItem(item)
+		// Sync enabled filters
+		filters := m.tree.GetEnabledFilters()
+		m.narrative.SetEnabledFilters(filters)
+		m.activity.SetEnabledFilters(filters)
+		m.combined.SetEnabledFilters(filters)
 
 	case newAgentMsg:
 		m.tree.AddAgent(msg.SessionID, msg.AgentID)
-		m.stream.SetEnabledFilters(m.tree.GetEnabledFilters())
+		m.syncFilters()
 
 	case newSessionMsg:
 		m.tree.AddSession(msg.SessionID, msg.ProjectPath)
-		m.stream.SetEnabledFilters(m.tree.GetEnabledFilters())
+		m.syncFilters()
 
 	case newBackgroundTaskMsg:
 		m.tree.AddBackgroundTask(msg.SessionID, msg.ParentAgentID, msg.ToolID, msg.ToolName, msg.OutputPath, msg.IsComplete)
@@ -143,11 +186,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.err = msg
 
 	case watcherReadyMsg:
-		// Initial sync of enabled filters
-		m.stream.SetEnabledFilters(m.tree.GetEnabledFilters())
+		m.syncFilters()
 	}
 
 	return m, tea.Batch(cmds...)
+}
+
+func (m *Model) syncFilters() {
+	filters := m.tree.GetEnabledFilters()
+	m.narrative.SetEnabledFilters(filters)
+	m.activity.SetEnabledFilters(filters)
+	m.combined.SetEnabledFilters(filters)
 }
 
 func (m *Model) pollWatcher() tea.Cmd {
@@ -173,7 +222,27 @@ func (m *Model) pollWatcher() tea.Cmd {
 	}
 }
 
+// focusedStream returns the stream that currently has focus
+func (m *Model) focusedStream() *StreamView {
+	if m.layout == LayoutSingle {
+		return m.combined
+	}
+	switch m.focus {
+	case FocusNarrative:
+		return m.narrative
+	case FocusActivity:
+		return m.activity
+	default:
+		return m.narrative
+	}
+}
+
 func (m *Model) handleKey(msg tea.KeyMsg) tea.Cmd {
+	// If any stream is in search mode, route keys there
+	if stream := m.focusedStream(); stream.IsSearchMode() {
+		return m.handleSearchKey(msg, stream)
+	}
+
 	switch msg.String() {
 	case "q", "ctrl+c":
 		m.quitting = true
@@ -187,87 +256,192 @@ func (m *Model) handleKey(msg tea.KeyMsg) tea.Cmd {
 		m.updateLayout()
 
 	case "tab":
-		if m.focus == FocusTree {
-			m.focus = FocusStream
+		m.cycleFocus()
+
+	case "1":
+		m.focus = FocusTree
+	case "2":
+		if m.layout == LayoutSplit {
+			m.focus = FocusNarrative
 		} else {
-			m.focus = FocusTree
+			m.focus = FocusActivity // in single mode, "2" focuses the stream
+		}
+	case "3":
+		if m.layout == LayoutSplit {
+			m.focus = FocusActivity
 		}
 
 	case "t":
-		m.stream.ToggleThinking()
+		m.activity.ToggleThinking()
+		m.combined.ToggleThinking()
 
 	case "i":
-		m.stream.ToggleToolInput()
+		m.activity.ToggleToolInput()
+		m.combined.ToggleToolInput()
 
 	case "o":
-		m.stream.ToggleToolOutput()
+		m.activity.ToggleToolOutput()
+		m.combined.ToggleToolOutput()
 
 	case "a":
-		m.stream.ToggleAutoScroll()
+		stream := m.focusedStream()
+		stream.ToggleAutoScroll()
 
 	case "j", "down":
 		if m.focus == FocusTree {
 			m.tree.MoveDown()
 		} else {
-			m.stream.ScrollDown(3)
+			m.focusedStream().ScrollDown(3)
 		}
 
 	case "k", "up":
 		if m.focus == FocusTree {
 			m.tree.MoveUp()
 		} else {
-			m.stream.ScrollUp(3)
+			m.focusedStream().ScrollUp(3)
 		}
 
 	case " ", "enter":
 		if m.focus == FocusTree {
-			// For background tasks, Enter loads the output
 			if node := m.tree.GetSelectedNode(); node != nil && node.Type == NodeTypeBackgroundTask {
 				m.loadBackgroundTaskOutput(node)
 			} else {
-				// For other nodes, toggle enabled state
 				m.tree.Toggle()
-				m.stream.SetEnabledFilters(m.tree.GetEnabledFilters())
+				m.syncFilters()
 			}
 		}
 
 	case "g":
-		// Go to top
-		m.stream.ScrollUp(9999)
+		if m.focus != FocusTree {
+			m.focusedStream().ScrollUp(9999)
+		}
 
 	case "G":
-		// Go to bottom and enable auto-scroll
-		m.stream.ScrollDown(9999)
-		if !m.stream.IsAutoScrollEnabled() {
-			m.stream.ToggleAutoScroll()
+		if m.focus != FocusTree {
+			stream := m.focusedStream()
+			stream.ScrollDown(9999)
+			if !stream.IsAutoScrollEnabled() {
+				stream.ToggleAutoScroll()
+			}
 		}
 
 	case "x", "d":
-		// Remove selected session (only when tree is focused)
 		if m.focus == FocusTree && m.watcher != nil {
 			sessionID := m.tree.GetSelectedSession()
 			if sessionID != "" {
 				m.watcher.RemoveSession(sessionID)
 				m.tree.RemoveSession(sessionID)
-				m.stream.SetEnabledFilters(m.tree.GetEnabledFilters())
+				m.syncFilters()
 			}
 		}
 
 	case "A":
-		// Toggle auto-discovery of new sessions
 		if m.watcher != nil {
 			m.watcher.ToggleAutoDiscovery()
+		}
+
+	case "f":
+		// Toggle fullscreen on focused pane
+		if m.focus != FocusTree {
+			m.fullscreen = !m.fullscreen
+			m.updateLayout()
+		}
+
+	case "=":
+		// Increase narrative split ratio
+		if m.layout == LayoutSplit && m.splitRatio < 0.8 {
+			m.splitRatio += 0.05
+			m.updateLayout()
+		}
+
+	case "-":
+		// Decrease narrative split ratio
+		if m.layout == LayoutSplit && m.splitRatio > 0.2 {
+			m.splitRatio -= 0.05
+			m.updateLayout()
+		}
+
+	case "/":
+		// Enter search mode on focused stream
+		if m.focus != FocusTree {
+			m.focusedStream().EnterSearch()
+		}
+
+	case "m":
+		// Toggle bookmark on first visible item (simplified: bookmark latest)
+		if m.focus != FocusTree {
+			stream := m.focusedStream()
+			if stream.ItemCount() > 0 {
+				stream.ToggleBookmark(stream.ItemCount() - 1)
+			}
+		}
+
+	case "'":
+		// Jump to next bookmark
+		if m.focus != FocusTree {
+			stream := m.focusedStream()
+			bookmarks := stream.GetBookmarks()
+			if len(bookmarks) > 0 {
+				// Scroll to top of bookmarked content
+				stream.ScrollUp(9999)
+			}
 		}
 	}
 
 	return nil
 }
 
+func (m *Model) handleSearchKey(msg tea.KeyMsg, stream *StreamView) tea.Cmd {
+	switch msg.String() {
+	case "esc":
+		stream.ExitSearch()
+	case "enter":
+		// Confirm search, exit search input mode but keep highlights
+		stream.ExitSearch()
+	case "backspace":
+		q := stream.SearchQuery()
+		if len(q) > 0 {
+			stream.SetSearchQuery(q[:len(q)-1])
+		}
+	case "ctrl+n":
+		stream.NextMatch()
+	case "ctrl+p":
+		stream.PrevMatch()
+	default:
+		// Append typed character to search query
+		key := msg.String()
+		if len(key) == 1 {
+			stream.SetSearchQuery(stream.SearchQuery() + key)
+		}
+	}
+	return nil
+}
+
+func (m *Model) cycleFocus() {
+	if m.layout == LayoutSingle {
+		// Tree <-> Combined stream
+		if m.focus == FocusTree {
+			m.focus = FocusNarrative // uses combined in single mode
+		} else {
+			m.focus = FocusTree
+		}
+		return
+	}
+	// 3-pane cycling: Tree -> Narrative -> Activity -> Tree
+	switch m.focus {
+	case FocusTree:
+		m.focus = FocusNarrative
+	case FocusNarrative:
+		m.focus = FocusActivity
+	case FocusActivity:
+		m.focus = FocusTree
+	}
+}
+
 func (m *Model) updateActivityStatus() {
 	if m.watcher == nil {
 		return
 	}
-	// Check activity within last 30 seconds
 	for _, info := range m.watcher.GetActivityInfo(30 * time.Second) {
 		m.tree.UpdateActivity(info.SessionID, info.AgentID, info.IsActive)
 	}
@@ -278,37 +452,38 @@ func (m *Model) loadBackgroundTaskOutput(node *TreeNode) {
 		return
 	}
 
-	// Read the file content
 	content, err := os.ReadFile(node.OutputPath)
 	if err != nil {
-		// Show error in stream
-		m.stream.AddItem(parser.StreamItem{
+		item := parser.StreamItem{
 			Type:      parser.TypeToolOutput,
 			SessionID: node.SessionID,
 			AgentID:   node.ParentAgentID,
 			Content:   fmt.Sprintf("Error reading task output: %v", err),
 			Timestamp: time.Now(),
-		})
+		}
+		m.activity.AddItem(item)
+		m.combined.AddItem(item)
 		return
 	}
 
-	// Create a stream item for the background task output
 	statusIcon := "⏳"
 	if node.IsComplete {
 		statusIcon = "✓"
 	}
 
-	m.stream.AddItem(parser.StreamItem{
+	item := parser.StreamItem{
 		Type:      parser.TypeToolOutput,
 		SessionID: node.SessionID,
 		AgentID:   node.ParentAgentID,
 		ToolName:  fmt.Sprintf("%s %s", statusIcon, node.Name),
 		Content:   string(content),
 		Timestamp: time.Now(),
-	})
+	}
+	m.activity.AddItem(item)
+	m.combined.AddItem(item)
 
-	// Scroll to bottom to see the new output
-	m.stream.ScrollDown(9999)
+	m.activity.ScrollDown(9999)
+	m.combined.ScrollDown(9999)
 }
 
 func (m *Model) updateLayout() {
@@ -319,12 +494,50 @@ func (m *Model) updateLayout() {
 	// Reserve space for header and help bar
 	contentHeight := m.height - 4
 
-	if m.showTree {
-		m.tree.SetSize(m.treeWidth, contentHeight)
-		m.stream.SetSize(m.width-m.treeWidth-5, contentHeight) // -5 for borders/padding/gap
-	} else {
-		m.stream.SetSize(m.width-2, contentHeight)
+	treeWidth := 0
+	if m.showTree && !m.fullscreen {
+		treeWidth = m.treeWidth
+		m.tree.SetSize(treeWidth, contentHeight)
 	}
+
+	streamWidth := m.width - 2 // base width minus outer padding
+	if m.showTree && !m.fullscreen {
+		streamWidth = m.width - treeWidth - 5 // borders/padding/gap
+	}
+
+	if m.layout == LayoutSingle {
+		m.combined.SetSize(streamWidth, contentHeight)
+		return
+	}
+
+	// Split mode: divide vertical space between narrative and activity
+	if m.fullscreen {
+		// Fullscreen: only the focused pane gets all space
+		switch m.focus {
+		case FocusNarrative:
+			m.narrative.SetSize(streamWidth, contentHeight)
+		case FocusActivity:
+			m.activity.SetSize(streamWidth, contentHeight)
+		}
+		return
+	}
+
+	// Calculate split heights (subtract 2 for pane label rows)
+	narrativeHeight := int(float64(contentHeight) * m.splitRatio)
+	activityHeight := contentHeight - narrativeHeight
+
+	// Minimum 3 lines per pane
+	if narrativeHeight < 3 {
+		narrativeHeight = 3
+		activityHeight = contentHeight - narrativeHeight
+	}
+	if activityHeight < 3 {
+		activityHeight = 3
+		narrativeHeight = contentHeight - activityHeight
+	}
+
+	m.narrative.SetSize(streamWidth, narrativeHeight)
+	m.activity.SetSize(streamWidth, activityHeight)
 }
 
 // View renders the UI
@@ -348,25 +561,31 @@ func (m *Model) View() string {
 	b.WriteString("\n")
 
 	// Main content
-	if m.showTree {
-		b.WriteString(m.renderWithTree())
+	if m.layout == LayoutSingle {
+		b.WriteString(m.renderSingleLayout())
 	} else {
-		b.WriteString(m.renderStreamOnly())
+		b.WriteString(m.renderSplitLayout())
 	}
 
-	// Help bar
-	b.WriteString("\n")
-	b.WriteString(m.renderHelp())
+	// Search bar (if active)
+	if stream := m.focusedStream(); stream.IsSearchMode() {
+		b.WriteString("\n")
+		b.WriteString(m.renderSearchBar(stream))
+	} else {
+		// Help bar
+		b.WriteString("\n")
+		b.WriteString(m.renderHelp())
+	}
 
 	return b.String()
 }
 
 func (m *Model) renderHeader() string {
-	// Toggle indicators
-	thinking := m.renderToggle("Thinking", m.stream.IsThinkingEnabled(), "t")
-	toolInput := m.renderToggle("Tools", m.stream.IsToolInputEnabled(), "i")
-	toolOutput := m.renderToggle("Output", m.stream.IsToolOutputEnabled(), "o")
-	autoScroll := m.renderToggle("Auto", m.stream.IsAutoScrollEnabled(), "a")
+	// Toggle indicators (type toggles apply to activity pane)
+	thinking := m.renderToggle("Thinking", m.activity.IsThinkingEnabled(), "t")
+	toolInput := m.renderToggle("Tools", m.activity.IsToolInputEnabled(), "i")
+	toolOutput := m.renderToggle("Output", m.activity.IsToolOutputEnabled(), "o")
+	autoScroll := m.renderToggle("Auto", m.focusedStream().IsAutoScrollEnabled(), "a")
 	treeToggle := m.renderToggle("Tree", m.showTree, "h")
 
 	toggles := fmt.Sprintf("%s  %s  %s  %s  %s",
@@ -391,9 +610,13 @@ func (m *Model) renderHeader() string {
 		}
 	}
 
-	// Build header - use plain text and apply headerStyle uniformly (like Rust version)
-	// Don't use Width() as it causes truncation on narrow terminals
-	headerText := fmt.Sprintf("%s  │  %s", toggles, sessionInfo)
+	// Layout indicator
+	layoutLabel := "split"
+	if m.layout == LayoutSingle {
+		layoutLabel = "single"
+	}
+
+	headerText := fmt.Sprintf("%s  │  %s  │  %s", toggles, sessionInfo, layoutLabel)
 	header := headerStyle.Render(headerText)
 
 	return header
@@ -407,44 +630,130 @@ func (m *Model) renderToggle(name string, enabled bool, key string) string {
 	return fmt.Sprintf("%s %s[%s]", checkbox, name, key)
 }
 
-func (m *Model) renderWithTree() string {
-	// Tree pane
-	treeBorder := treeBorderStyle
-	if m.focus == FocusTree {
-		treeBorder = treeBorder.BorderForeground(primaryColor)
+func (m *Model) renderSplitLayout() string {
+	streamWidth := m.width - 2
+	if m.showTree && !m.fullscreen {
+		streamWidth = m.width - m.treeWidth - 5
 	}
-	treePane := treeBorder.
-		Width(m.treeWidth).
-		Height(m.height - 4).
-		Render(m.tree.View())
 
-	// Stream pane
-	streamBorder := streamBorderStyle
-	if m.focus == FocusStream {
-		streamBorder = streamBorder.BorderForeground(primaryColor)
+	contentHeight := m.height - 4
+
+	// Build the stream column (narrative on top, activity on bottom)
+	var streamCol string
+
+	if m.fullscreen {
+		// Only show the focused pane
+		switch m.focus {
+		case FocusNarrative:
+			border := narrativeBorderStyle.BorderForeground(primaryColor)
+			streamCol = border.
+				Width(streamWidth).
+				Height(contentHeight).
+				Render(m.narrative.View())
+		case FocusActivity:
+			border := activityBorderStyle.BorderForeground(primaryColor)
+			streamCol = border.
+				Width(streamWidth).
+				Height(contentHeight).
+				Render(m.activity.View())
+		}
+	} else {
+		narrativeHeight := int(float64(contentHeight) * m.splitRatio)
+		activityHeight := contentHeight - narrativeHeight
+
+		// Narrative pane
+		narrativeBorder := narrativeBorderStyle
+		if m.focus == FocusNarrative {
+			narrativeBorder = narrativeBorder.BorderForeground(primaryColor)
+		}
+		narrativePane := narrativeBorder.
+			Width(streamWidth).
+			Height(narrativeHeight).
+			Render(m.narrative.View())
+
+		// Activity pane
+		activityBorder := activityBorderStyle
+		if m.focus == FocusActivity {
+			activityBorder = activityBorder.BorderForeground(primaryColor)
+		}
+		activityPane := activityBorder.
+			Width(streamWidth).
+			Height(activityHeight).
+			Render(m.activity.View())
+
+		streamCol = lipgloss.JoinVertical(lipgloss.Left, narrativePane, activityPane)
 	}
-	streamPane := streamBorder.
-		Width(m.width - m.treeWidth - 5).
-		Height(m.height - 4).
-		Render(m.stream.View())
 
-	return lipgloss.JoinHorizontal(lipgloss.Top, treePane, " ", streamPane)
+	if m.showTree && !m.fullscreen {
+		treeBorder := treeBorderStyle
+		if m.focus == FocusTree {
+			treeBorder = treeBorder.BorderForeground(primaryColor)
+		}
+		treePane := treeBorder.
+			Width(m.treeWidth).
+			Height(contentHeight).
+			Render(m.tree.View())
+
+		return lipgloss.JoinHorizontal(lipgloss.Top, treePane, " ", streamCol)
+	}
+
+	return streamCol
 }
 
-func (m *Model) renderStreamOnly() string {
+func (m *Model) renderSingleLayout() string {
+	contentHeight := m.height - 4
+
+	if m.showTree {
+		treeBorder := treeBorderStyle
+		if m.focus == FocusTree {
+			treeBorder = treeBorder.BorderForeground(primaryColor)
+		}
+		treePane := treeBorder.
+			Width(m.treeWidth).
+			Height(contentHeight).
+			Render(m.tree.View())
+
+		streamBorder := streamBorderStyle
+		if m.focus != FocusTree {
+			streamBorder = streamBorder.BorderForeground(primaryColor)
+		}
+		streamPane := streamBorder.
+			Width(m.width - m.treeWidth - 5).
+			Height(contentHeight).
+			Render(m.combined.View())
+
+		return lipgloss.JoinHorizontal(lipgloss.Top, treePane, " ", streamPane)
+	}
+
 	streamBorder := streamBorderStyle.BorderForeground(primaryColor)
 	return streamBorder.
 		Width(m.width - 2).
-		Height(m.height - 4).
-		Render(m.stream.View())
+		Height(contentHeight).
+		Render(m.combined.View())
+}
+
+func (m *Model) renderSearchBar(stream *StreamView) string {
+	matchInfo := ""
+	if stream.SearchMatchCount() > 0 {
+		matchInfo = fmt.Sprintf(" [%d/%d]", stream.SearchCursorPos()+1, stream.SearchMatchCount())
+	} else if stream.SearchQuery() != "" {
+		matchInfo = " [no matches]"
+	}
+	return searchBarStyle.Render(fmt.Sprintf("/%s%s", stream.SearchQuery(), matchInfo))
 }
 
 func (m *Model) renderHelp() string {
 	var help string
-	if m.focus == FocusTree {
-		help = "j/k: navigate │ space: toggle │ x: remove │ A: auto-discover │ q: quit"
-	} else {
-		help = "j/k: scroll │ g/G: top/bottom │ A: auto-discover │ tab: tree │ q: quit"
+	switch m.focus {
+	case FocusTree:
+		help = "j/k: navigate │ space: toggle │ x: remove │ tab: next pane │ q: quit"
+	case FocusNarrative, FocusActivity:
+		parts := []string{"j/k: scroll", "g/G: top/bottom", "/: search", "f: fullscreen"}
+		if m.layout == LayoutSplit {
+			parts = append(parts, "=/−: resize")
+		}
+		parts = append(parts, "m: bookmark", "tab: next pane", "q: quit")
+		help = strings.Join(parts, " │ ")
 	}
 	return helpStyle.Render(help)
 }
