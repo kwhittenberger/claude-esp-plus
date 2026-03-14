@@ -113,6 +113,7 @@ func TestStreamView_TypeFiltering(t *testing.T) {
 	s.AddItem(newTestItem(parser.TypeThinking, "s1", "", "thinking"))
 	s.AddItem(newTestItem(parser.TypeToolInput, "s1", "", "input"))
 	s.AddItem(newTestItem(parser.TypeToolOutput, "s1", "", "output"))
+	s.FlushIfDirty()
 
 	// All enabled by default
 	view := s.View()
@@ -143,6 +144,7 @@ func TestStreamView_SessionFiltering(t *testing.T) {
 
 	// Only enable sess1
 	s.SetEnabledFilters([]EnabledFilter{{SessionID: "sess1", AgentID: ""}})
+	s.FlushIfDirty()
 	view := s.View()
 
 	if !strings.Contains(view, "from session 1") {

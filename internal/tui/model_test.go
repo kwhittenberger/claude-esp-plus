@@ -9,27 +9,27 @@ func TestModel_FocusCyclingSplitMode(t *testing.T) {
 	m := NewModel("", false, 500*time.Millisecond)
 	m.SetLayout(LayoutSplit)
 
-	// Default focus is FocusNarrative
-	if m.focus != FocusNarrative {
-		t.Errorf("initial focus = %d, want FocusNarrative (%d)", m.focus, FocusNarrative)
-	}
-
-	// Cycle: Narrative -> Activity
-	m.cycleFocus()
-	if m.focus != FocusActivity {
-		t.Errorf("after 1st cycle, focus = %d, want FocusActivity (%d)", m.focus, FocusActivity)
-	}
-
-	// Cycle: Activity -> Tree
-	m.cycleFocus()
+	// Default focus is FocusTree
 	if m.focus != FocusTree {
-		t.Errorf("after 2nd cycle, focus = %d, want FocusTree (%d)", m.focus, FocusTree)
+		t.Errorf("initial focus = %d, want FocusTree (%d)", m.focus, FocusTree)
 	}
 
 	// Cycle: Tree -> Narrative
 	m.cycleFocus()
 	if m.focus != FocusNarrative {
-		t.Errorf("after 3rd cycle, focus = %d, want FocusNarrative (%d)", m.focus, FocusNarrative)
+		t.Errorf("after 1st cycle, focus = %d, want FocusNarrative (%d)", m.focus, FocusNarrative)
+	}
+
+	// Cycle: Narrative -> Activity
+	m.cycleFocus()
+	if m.focus != FocusActivity {
+		t.Errorf("after 2nd cycle, focus = %d, want FocusActivity (%d)", m.focus, FocusActivity)
+	}
+
+	// Cycle: Activity -> Tree
+	m.cycleFocus()
+	if m.focus != FocusTree {
+		t.Errorf("after 3rd cycle, focus = %d, want FocusTree (%d)", m.focus, FocusTree)
 	}
 }
 

@@ -60,7 +60,7 @@ func NewModel(sessionID string, skipHistory bool, pollInterval time.Duration) *M
 		narrative:    NewStreamView(NarrativeFilter),
 		activity:     NewStreamView(ActivityFilter),
 		combined:     NewStreamView(AllFilter),
-		focus:        FocusNarrative,
+		focus:        FocusTree,
 		layout:       LayoutSplit,
 		showTree:     true,
 		treeWidth:    25,
@@ -158,18 +158,26 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, m.tick())
 		cmds = append(cmds, m.pollWatcher())
 		m.updateActivityStatus()
+		// Only flush visible panes to keep rendering fast
+		if m.layout == LayoutSplit {
+			m.narrative.FlushIfDirty()
+			m.activity.FlushIfDirty()
+		} else {
+			m.combined.FlushIfDirty()
+		}
 
 	case streamItemMsg:
 		item := parser.StreamItem(msg)
-		// Route item to the appropriate stream views
 		m.narrative.AddItem(item)
 		m.activity.AddItem(item)
 		m.combined.AddItem(item)
-		// Sync enabled filters
-		filters := m.tree.GetEnabledFilters()
-		m.narrative.SetEnabledFilters(filters)
-		m.activity.SetEnabledFilters(filters)
-		m.combined.SetEnabledFilters(filters)
+
+	case batchItemsMsg:
+		for _, item := range msg {
+			m.narrative.AddItem(item)
+			m.activity.AddItem(item)
+			m.combined.AddItem(item)
+		}
 
 	case newAgentMsg:
 		m.tree.AddAgent(msg.SessionID, msg.AgentID)
@@ -199,15 +207,17 @@ func (m *Model) syncFilters() {
 	m.combined.SetEnabledFilters(filters)
 }
 
+// batchItemsMsg carries multiple items drained in one poll cycle
+type batchItemsMsg []parser.StreamItem
+
 func (m *Model) pollWatcher() tea.Cmd {
 	if m.watcher == nil {
 		return nil
 	}
 
 	return func() tea.Msg {
+		// First, check for structural messages (agents, sessions, tasks, errors)
 		select {
-		case item := <-m.watcher.Items:
-			return streamItemMsg(item)
 		case agent := <-m.watcher.NewAgent:
 			return newAgentMsg(agent)
 		case session := <-m.watcher.NewSession:
@@ -217,8 +227,24 @@ func (m *Model) pollWatcher() tea.Cmd {
 		case err := <-m.watcher.Errors:
 			return errMsg(err)
 		default:
-			return nil
 		}
+
+		// Batch-drain up to 50 items per poll to catch up quickly
+		var batch []parser.StreamItem
+		for range 50 {
+			select {
+			case item := <-m.watcher.Items:
+				batch = append(batch, item)
+			default:
+				// Channel empty, stop draining
+				goto done
+			}
+		}
+	done:
+		if len(batch) > 0 {
+			return batchItemsMsg(batch)
+		}
+		return nil
 	}
 }
 
@@ -630,6 +656,14 @@ func (m *Model) renderToggle(name string, enabled bool, key string) string {
 	return fmt.Sprintf("%s %s[%s]", checkbox, name, key)
 }
 
+func (m *Model) renderPaneContent(stream *StreamView, title string) string {
+	content := stream.View()
+	if stream.ItemCount() == 0 {
+		content = emptyPaneStyle.Render("  (no items yet)")
+	}
+	return content
+}
+
 func (m *Model) renderSplitLayout() string {
 	streamWidth := m.width - 2
 	if m.showTree && !m.fullscreen {
@@ -645,54 +679,73 @@ func (m *Model) renderSplitLayout() string {
 		// Only show the focused pane
 		switch m.focus {
 		case FocusNarrative:
-			border := narrativeBorderStyle.BorderForeground(primaryColor)
-			streamCol = border.
+			title := paneTitleActiveStyle.Render(" Narrative ")
+			content := m.renderPaneContent(m.narrative, "Narrative")
+			streamCol = narrativeBorderActive.
 				Width(streamWidth).
 				Height(contentHeight).
-				Render(m.narrative.View())
+				Render(title + "\n" + content)
 		case FocusActivity:
-			border := activityBorderStyle.BorderForeground(primaryColor)
-			streamCol = border.
+			title := paneTitleActiveStyle.Render(" Activity ")
+			content := m.renderPaneContent(m.activity, "Activity")
+			streamCol = activityBorderActive.
 				Width(streamWidth).
 				Height(contentHeight).
-				Render(m.activity.View())
+				Render(title + "\n" + content)
 		}
 	} else {
 		narrativeHeight := int(float64(contentHeight) * m.splitRatio)
 		activityHeight := contentHeight - narrativeHeight
 
 		// Narrative pane
-		narrativeBorder := narrativeBorderStyle
+		var narrativeBorder lipgloss.Style
+		var narrativeTitle string
 		if m.focus == FocusNarrative {
-			narrativeBorder = narrativeBorder.BorderForeground(primaryColor)
+			narrativeBorder = narrativeBorderActive
+			narrativeTitle = paneTitleActiveStyle.Render(" ► Narrative ")
+		} else {
+			narrativeBorder = narrativeBorderInactive
+			narrativeTitle = paneTitleInactiveStyle.Render("   Narrative ")
 		}
+		narrativeContent := m.renderPaneContent(m.narrative, "Narrative")
 		narrativePane := narrativeBorder.
 			Width(streamWidth).
 			Height(narrativeHeight).
-			Render(m.narrative.View())
+			Render(narrativeTitle + "\n" + narrativeContent)
 
 		// Activity pane
-		activityBorder := activityBorderStyle
+		var activityBorder lipgloss.Style
+		var activityTitle string
 		if m.focus == FocusActivity {
-			activityBorder = activityBorder.BorderForeground(primaryColor)
+			activityBorder = activityBorderActive
+			activityTitle = paneTitleActiveStyle.Render(" ► Activity ")
+		} else {
+			activityBorder = activityBorderInactive
+			activityTitle = paneTitleInactiveStyle.Render("   Activity ")
 		}
+		activityContent := m.renderPaneContent(m.activity, "Activity")
 		activityPane := activityBorder.
 			Width(streamWidth).
 			Height(activityHeight).
-			Render(m.activity.View())
+			Render(activityTitle + "\n" + activityContent)
 
 		streamCol = lipgloss.JoinVertical(lipgloss.Left, narrativePane, activityPane)
 	}
 
 	if m.showTree && !m.fullscreen {
-		treeBorder := treeBorderStyle
+		var treeBorder lipgloss.Style
+		var treeTitle string
 		if m.focus == FocusTree {
-			treeBorder = treeBorder.BorderForeground(primaryColor)
+			treeBorder = treeBorderActive
+			treeTitle = paneTitleActiveStyle.Render(" ► Sessions ")
+		} else {
+			treeBorder = treeBorderInactive
+			treeTitle = paneTitleInactiveStyle.Render("   Sessions ")
 		}
 		treePane := treeBorder.
 			Width(m.treeWidth).
 			Height(contentHeight).
-			Render(m.tree.View())
+			Render(treeTitle + "\n" + m.tree.View())
 
 		return lipgloss.JoinHorizontal(lipgloss.Top, treePane, " ", streamCol)
 	}
@@ -704,32 +757,44 @@ func (m *Model) renderSingleLayout() string {
 	contentHeight := m.height - 4
 
 	if m.showTree {
-		treeBorder := treeBorderStyle
+		var treeBorder lipgloss.Style
+		var treeTitle string
 		if m.focus == FocusTree {
-			treeBorder = treeBorder.BorderForeground(primaryColor)
+			treeBorder = treeBorderActive
+			treeTitle = paneTitleActiveStyle.Render(" ► Sessions ")
+		} else {
+			treeBorder = treeBorderInactive
+			treeTitle = paneTitleInactiveStyle.Render("   Sessions ")
 		}
 		treePane := treeBorder.
 			Width(m.treeWidth).
 			Height(contentHeight).
-			Render(m.tree.View())
+			Render(treeTitle + "\n" + m.tree.View())
 
-		streamBorder := streamBorderStyle
+		var streamBorder lipgloss.Style
+		var streamTitle string
 		if m.focus != FocusTree {
-			streamBorder = streamBorder.BorderForeground(primaryColor)
+			streamBorder = activityBorderActive
+			streamTitle = paneTitleActiveStyle.Render(" ► Stream ")
+		} else {
+			streamBorder = activityBorderInactive
+			streamTitle = paneTitleInactiveStyle.Render("   Stream ")
 		}
+		content := m.renderPaneContent(m.combined, "Stream")
 		streamPane := streamBorder.
 			Width(m.width - m.treeWidth - 5).
 			Height(contentHeight).
-			Render(m.combined.View())
+			Render(streamTitle + "\n" + content)
 
 		return lipgloss.JoinHorizontal(lipgloss.Top, treePane, " ", streamPane)
 	}
 
-	streamBorder := streamBorderStyle.BorderForeground(primaryColor)
-	return streamBorder.
+	streamTitle := paneTitleActiveStyle.Render(" ► Stream ")
+	content := m.renderPaneContent(m.combined, "Stream")
+	return activityBorderActive.
 		Width(m.width - 2).
 		Height(contentHeight).
-		Render(m.combined.View())
+		Render(streamTitle + "\n" + content)
 }
 
 func (m *Model) renderSearchBar(stream *StreamView) string {
@@ -743,6 +808,18 @@ func (m *Model) renderSearchBar(stream *StreamView) string {
 }
 
 func (m *Model) renderHelp() string {
+	// Focus indicator
+	focusName := ""
+	switch m.focus {
+	case FocusTree:
+		focusName = "Sessions"
+	case FocusNarrative:
+		focusName = "Narrative"
+	case FocusActivity:
+		focusName = "Activity"
+	}
+	focusLabel := focusIndicatorStyle.Render("[" + focusName + "]")
+
 	var help string
 	switch m.focus {
 	case FocusTree:
@@ -755,5 +832,5 @@ func (m *Model) renderHelp() string {
 		parts = append(parts, "m: bookmark", "tab: next pane", "q: quit")
 		help = strings.Join(parts, " │ ")
 	}
-	return helpStyle.Render(help)
+	return focusLabel + " " + helpStyle.Render(help)
 }

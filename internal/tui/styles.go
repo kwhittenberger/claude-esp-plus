@@ -9,7 +9,9 @@ var (
 	warningColor   = lipgloss.Color("#F59E0B") // Yellow/Orange
 	errorColor     = lipgloss.Color("#EF4444") // Red
 	mutedColor     = lipgloss.Color("#6B7280") // Gray
+	dimColor       = lipgloss.Color("#374151") // Very dim gray for inactive borders
 	bgColor        = lipgloss.Color("#1F2937") // Dark gray
+	activeColor    = lipgloss.Color("#A78BFA") // Bright purple for active borders
 
 	// Thinking style - purple
 	thinkingIcon  = "🧠"
@@ -35,7 +37,7 @@ var (
 	toolOutputContentStyle = lipgloss.NewStyle().
 				Foreground(lipgloss.Color("#6EE7B7"))
 
-	// Text style - white (but we probably won't show this)
+	// Text style - white
 	textIcon  = "💬"
 	textStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#F9FAFB"))
@@ -50,8 +52,8 @@ var (
 
 	// Tree styles
 	treeSelectedStyle = lipgloss.NewStyle().
-				Background(lipgloss.Color("#374151")).
-				Foreground(lipgloss.Color("#F9FAFB")).
+				Background(lipgloss.Color("#7C3AED")).
+				Foreground(lipgloss.Color("#FFFFFF")).
 				Bold(true)
 	treeNormalStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#D1D5DB"))
@@ -60,15 +62,41 @@ var (
 	treeUncheckedStyle = lipgloss.NewStyle().
 				Foreground(mutedColor)
 
-	// Border styles
-	treeBorderStyle = lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(mutedColor).
-			Padding(0, 1)
+	// Border styles — inactive uses dim borders, active uses bright thick borders
+	treeBorderInactive = lipgloss.NewStyle().
+				Border(lipgloss.RoundedBorder()).
+				BorderForeground(dimColor).
+				Padding(0, 1)
+	treeBorderActive = lipgloss.NewStyle().
+				Border(lipgloss.ThickBorder()).
+				BorderForeground(activeColor).
+				Padding(0, 1)
 
+	// Keep old names for backward compat in single-layout mode
+	treeBorderStyle   = treeBorderInactive
 	streamBorderStyle = lipgloss.NewStyle().
 				Border(lipgloss.RoundedBorder()).
-				BorderForeground(mutedColor).
+				BorderForeground(dimColor).
+				Padding(0, 1)
+
+	// Narrative pane borders
+	narrativeBorderInactive = lipgloss.NewStyle().
+				Border(lipgloss.RoundedBorder()).
+				BorderForeground(dimColor).
+				Padding(0, 1)
+	narrativeBorderActive = lipgloss.NewStyle().
+				Border(lipgloss.ThickBorder()).
+				BorderForeground(activeColor).
+				Padding(0, 1)
+
+	// Activity pane borders
+	activityBorderInactive = lipgloss.NewStyle().
+				Border(lipgloss.RoundedBorder()).
+				BorderForeground(dimColor).
+				Padding(0, 1)
+	activityBorderActive = lipgloss.NewStyle().
+				Border(lipgloss.ThickBorder()).
+				BorderForeground(activeColor).
 				Padding(0, 1)
 
 	// Header/toggle bar
@@ -95,6 +123,11 @@ var (
 	helpStyle = lipgloss.NewStyle().
 			Foreground(mutedColor)
 
+	// Focus indicator in help bar
+	focusIndicatorStyle = lipgloss.NewStyle().
+				Foreground(activeColor).
+				Bold(true)
+
 	// Separator
 	separatorStyle = lipgloss.NewStyle().
 			Foreground(mutedColor)
@@ -103,17 +136,12 @@ var (
 	mutedStyle = lipgloss.NewStyle().
 			Foreground(mutedColor)
 
-	// Narrative pane border (same base as stream, distinguished by focus color)
-	narrativeBorderStyle = lipgloss.NewStyle().
-				Border(lipgloss.RoundedBorder()).
-				BorderForeground(mutedColor).
-				Padding(0, 1)
-
-	// Activity pane border
-	activityBorderStyle = lipgloss.NewStyle().
-				Border(lipgloss.RoundedBorder()).
-				BorderForeground(mutedColor).
-				Padding(0, 1)
+	// Pane title styles
+	paneTitleActiveStyle = lipgloss.NewStyle().
+				Foreground(activeColor).
+				Bold(true)
+	paneTitleInactiveStyle = lipgloss.NewStyle().
+				Foreground(dimColor)
 
 	// Search highlight styles
 	searchMatchStyle = lipgloss.NewStyle().
@@ -133,10 +161,10 @@ var (
 				Foreground(lipgloss.Color("#F59E0B")).
 				Bold(true)
 
-	// Pane label styles
-	paneLabelStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#9CA3AF")).
-			Bold(true)
+	// Empty pane placeholder
+	emptyPaneStyle = lipgloss.NewStyle().
+			Foreground(dimColor).
+			Italic(true)
 )
 
 // Helper to truncate strings

@@ -65,6 +65,14 @@ type StreamView struct {
 	// Glamour rendering (for narrative pane)
 	useGlamour bool
 	glamourFn  func(string, int) string // optional markdown renderer
+
+	// Dirty flag for deferred rendering
+	dirty bool
+
+	// Incremental rendering cache
+	renderedContent strings.Builder // accumulated rendered output
+	renderedCount   int             // how many items have been rendered into the cache
+	needsFullRebuild bool          // forces full re-render (on filter change, search, etc.)
 }
 
 // NewStreamView creates a new stream view with a filter function
@@ -90,11 +98,15 @@ func NewStreamView(filter StreamFilter) *StreamView {
 func (s *StreamView) SetGlamourRenderer(fn func(string, int) string) {
 	s.glamourFn = fn
 	s.useGlamour = fn != nil
+	s.needsFullRebuild = true
 	s.updateContent()
 }
 
 // SetSize updates dimensions
 func (s *StreamView) SetSize(width, height int) {
+	if s.width != width {
+		s.needsFullRebuild = true // width change means re-wrap
+	}
 	s.width = width
 	s.height = height
 	s.viewport.Width = width - 2 // account for border
@@ -102,7 +114,8 @@ func (s *StreamView) SetSize(width, height int) {
 	s.updateContent()
 }
 
-// AddItem adds a new item to the stream
+// AddItem adds a new item to the stream. Does NOT re-render immediately;
+// call FlushIfDirty() on the next tick to batch-render.
 func (s *StreamView) AddItem(item parser.StreamItem) {
 	// Only accept items that pass the stream-level filter
 	if s.filterFn != nil && !s.filterFn(item) {
@@ -122,30 +135,42 @@ func (s *StreamView) AddItem(item parser.StreamItem) {
 	if len(s.items) > MaxStreamItems {
 		s.items = s.items[len(s.items)-MaxStreamItems:]
 	}
-	s.updateContent()
+	s.dirty = true
+}
+
+// FlushIfDirty re-renders viewport content if items have been added since last flush.
+func (s *StreamView) FlushIfDirty() {
+	if s.dirty {
+		s.dirty = false
+		s.updateContent()
+	}
 }
 
 // SetEnabledFilters updates which session/agent combos are visible
 func (s *StreamView) SetEnabledFilters(filters []EnabledFilter) {
 	s.enabledFilters = filters
+	s.needsFullRebuild = true
 	s.updateContent()
 }
 
 // ToggleThinking toggles thinking visibility
 func (s *StreamView) ToggleThinking() {
 	s.showThinking = !s.showThinking
+	s.needsFullRebuild = true
 	s.updateContent()
 }
 
 // ToggleToolInput toggles tool input visibility
 func (s *StreamView) ToggleToolInput() {
 	s.showToolInput = !s.showToolInput
+	s.needsFullRebuild = true
 	s.updateContent()
 }
 
 // ToggleToolOutput toggles tool output visibility
 func (s *StreamView) ToggleToolOutput() {
 	s.showToolOutput = !s.showToolOutput
+	s.needsFullRebuild = true
 	s.updateContent()
 }
 
@@ -201,6 +226,7 @@ func (s *StreamView) ExitSearch() {
 	s.searchQuery = ""
 	s.searchMatches = nil
 	s.searchCursor = 0
+	s.needsFullRebuild = true
 	s.updateContent()
 }
 
@@ -218,6 +244,7 @@ func (s *StreamView) SearchQuery() string {
 func (s *StreamView) SetSearchQuery(q string) {
 	s.searchQuery = q
 	s.recomputeSearchMatches()
+	s.needsFullRebuild = true
 	s.updateContent()
 }
 
@@ -237,6 +264,7 @@ func (s *StreamView) NextMatch() {
 		return
 	}
 	s.searchCursor = (s.searchCursor + 1) % len(s.searchMatches)
+	s.needsFullRebuild = true
 	s.updateContent()
 }
 
@@ -246,6 +274,7 @@ func (s *StreamView) PrevMatch() {
 		return
 	}
 	s.searchCursor = (s.searchCursor - 1 + len(s.searchMatches)) % len(s.searchMatches)
+	s.needsFullRebuild = true
 	s.updateContent()
 }
 
@@ -280,6 +309,7 @@ func (s *StreamView) ToggleBookmark(itemIndex int) {
 	} else {
 		s.bookmarks[itemIndex] = true
 	}
+	s.needsFullRebuild = true
 	s.updateContent()
 }
 
@@ -354,50 +384,58 @@ func (s *StreamView) isItemVisible(item parser.StreamItem) bool {
 }
 
 func (s *StreamView) updateContent() {
-	var b strings.Builder
 	contentWidth := s.width - 4 // account for borders and padding
-
-	searchActive := s.searchMode && s.searchQuery != ""
-	currentMatchIdx := -1
-	if searchActive && len(s.searchMatches) > 0 {
-		currentMatchIdx = s.searchMatches[s.searchCursor]
+	if contentWidth < 1 {
+		contentWidth = 1
 	}
 
-	for i, item := range s.items {
+	searchActive := s.searchMode && s.searchQuery != ""
+
+	// Full rebuild needed when filters, search, or bookmarks change
+	if s.needsFullRebuild {
+		s.renderedContent.Reset()
+		s.renderedCount = 0
+		s.needsFullRebuild = false
+	}
+
+	// Only render items we haven't rendered yet (incremental)
+	for i := s.renderedCount; i < len(s.items); i++ {
+		item := s.items[i]
 		if !s.isItemVisible(item) {
 			continue
 		}
 
 		// Bookmark gutter
 		if s.bookmarks[i] {
-			b.WriteString(bookmarkGutterStyle.Render("▎"))
-		}
-
-		// Check if this item is the current search match
-		isCurrentMatch := searchActive && i == currentMatchIdx
-		isAnyMatch := false
-		if searchActive {
-			for _, mi := range s.searchMatches {
-				if mi == i {
-					isAnyMatch = true
-					break
-				}
-			}
+			s.renderedContent.WriteString(bookmarkGutterStyle.Render("▎"))
 		}
 
 		rendered := s.renderItem(item, contentWidth)
 
-		if isCurrentMatch {
-			rendered = searchCurrentMatchStyle.Render(rendered)
-		} else if isAnyMatch {
-			rendered = searchMatchStyle.Render(rendered)
+		// Search highlighting (only during full rebuilds when search is active)
+		if searchActive {
+			currentMatchIdx := -1
+			if len(s.searchMatches) > 0 {
+				currentMatchIdx = s.searchMatches[s.searchCursor]
+			}
+			if i == currentMatchIdx {
+				rendered = searchCurrentMatchStyle.Render(rendered)
+			} else {
+				for _, mi := range s.searchMatches {
+					if mi == i {
+						rendered = searchMatchStyle.Render(rendered)
+						break
+					}
+				}
+			}
 		}
 
-		b.WriteString(rendered)
-		b.WriteString("\n")
+		s.renderedContent.WriteString(rendered)
+		s.renderedContent.WriteString("\n")
 	}
+	s.renderedCount = len(s.items)
 
-	s.viewport.SetContent(b.String())
+	s.viewport.SetContent(s.renderedContent.String())
 	if s.autoScroll {
 		s.viewport.GotoBottom()
 	}
@@ -458,7 +496,11 @@ func (s *StreamView) renderItem(item parser.StreamItem, width int) string {
 	}
 
 	// Add separator line
-	b.WriteString("\n" + separatorStyle.Render(strings.Repeat("─", min(width, 60))))
+	sepWidth := min(width, 60)
+	if sepWidth < 1 {
+		sepWidth = 1
+	}
+	b.WriteString("\n" + separatorStyle.Render(strings.Repeat("─", sepWidth)))
 
 	return b.String()
 }
