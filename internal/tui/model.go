@@ -172,13 +172,6 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.activity.AddItem(item)
 		m.combined.AddItem(item)
 
-	case batchItemsMsg:
-		for _, item := range msg {
-			m.narrative.AddItem(item)
-			m.activity.AddItem(item)
-			m.combined.AddItem(item)
-		}
-
 	case newAgentMsg:
 		m.tree.AddAgent(msg.SessionID, msg.AgentID)
 		m.syncFilters()
@@ -207,17 +200,15 @@ func (m *Model) syncFilters() {
 	m.combined.SetEnabledFilters(filters)
 }
 
-// batchItemsMsg carries multiple items drained in one poll cycle
-type batchItemsMsg []parser.StreamItem
-
 func (m *Model) pollWatcher() tea.Cmd {
 	if m.watcher == nil {
 		return nil
 	}
 
 	return func() tea.Msg {
-		// First, check for structural messages (agents, sessions, tasks, errors)
 		select {
+		case item := <-m.watcher.Items:
+			return streamItemMsg(item)
 		case agent := <-m.watcher.NewAgent:
 			return newAgentMsg(agent)
 		case session := <-m.watcher.NewSession:
@@ -227,24 +218,8 @@ func (m *Model) pollWatcher() tea.Cmd {
 		case err := <-m.watcher.Errors:
 			return errMsg(err)
 		default:
+			return nil
 		}
-
-		// Batch-drain up to 50 items per poll to catch up quickly
-		var batch []parser.StreamItem
-		for range 50 {
-			select {
-			case item := <-m.watcher.Items:
-				batch = append(batch, item)
-			default:
-				// Channel empty, stop draining
-				goto done
-			}
-		}
-	done:
-		if len(batch) > 0 {
-			return batchItemsMsg(batch)
-		}
-		return nil
 	}
 }
 
@@ -664,6 +639,53 @@ func (m *Model) renderPaneContent(stream *StreamView, title string) string {
 	return content
 }
 
+// renderBorderedPane draws a simple border around content without expensive lipgloss
+// Width/Height processing. The viewport already constrains its output dimensions.
+func renderBorderedPane(title, content string, width int, height int, active bool) string {
+	borderColor := dimColor
+	if active {
+		borderColor = activeColor
+	}
+	borderStyle := lipgloss.NewStyle().Foreground(borderColor)
+
+	// Top border with title
+	titleLen := lipgloss.Width(title)
+	topFill := width - titleLen - 2
+	if topFill < 0 {
+		topFill = 0
+	}
+	top := borderStyle.Render("┌" + strings.Repeat("─", 1)) + title +
+		borderStyle.Render(strings.Repeat("─", topFill) + "┐")
+
+	// Bottom border
+	bottom := borderStyle.Render("└" + strings.Repeat("─", width) + "┘")
+
+	// Side borders on content lines
+	vbar := borderStyle.Render("│")
+	lines := strings.Split(content, "\n")
+
+	// Pad or truncate to fill height (account for title line)
+	targetLines := height - 2 // minus top and bottom border
+	for len(lines) < targetLines {
+		lines = append(lines, "")
+	}
+	if len(lines) > targetLines {
+		lines = lines[:targetLines]
+	}
+
+	var b strings.Builder
+	b.WriteString(top)
+	b.WriteString("\n")
+	for _, line := range lines {
+		b.WriteString(vbar)
+		b.WriteString(line)
+		b.WriteString("\n")
+	}
+	b.WriteString(bottom)
+
+	return b.String()
+}
+
 func (m *Model) renderSplitLayout() string {
 	streamWidth := m.width - 2
 	if m.showTree && !m.fullscreen {
@@ -676,76 +698,46 @@ func (m *Model) renderSplitLayout() string {
 	var streamCol string
 
 	if m.fullscreen {
-		// Only show the focused pane
 		switch m.focus {
 		case FocusNarrative:
 			title := paneTitleActiveStyle.Render(" Narrative ")
-			content := m.renderPaneContent(m.narrative, "Narrative")
-			streamCol = narrativeBorderActive.
-				Width(streamWidth).
-				Height(contentHeight).
-				Render(title + "\n" + content)
+			streamCol = renderBorderedPane(title,
+				m.renderPaneContent(m.narrative, "Narrative"), streamWidth, contentHeight, true)
 		case FocusActivity:
 			title := paneTitleActiveStyle.Render(" Activity ")
-			content := m.renderPaneContent(m.activity, "Activity")
-			streamCol = activityBorderActive.
-				Width(streamWidth).
-				Height(contentHeight).
-				Render(title + "\n" + content)
+			streamCol = renderBorderedPane(title,
+				m.renderPaneContent(m.activity, "Activity"), streamWidth, contentHeight, true)
 		}
 	} else {
 		narrativeHeight := int(float64(contentHeight) * m.splitRatio)
 		activityHeight := contentHeight - narrativeHeight
 
-		// Narrative pane
-		var narrativeBorder lipgloss.Style
-		var narrativeTitle string
-		if m.focus == FocusNarrative {
-			narrativeBorder = narrativeBorderActive
-			narrativeTitle = paneTitleActiveStyle.Render(" ► Narrative ")
-		} else {
-			narrativeBorder = narrativeBorderInactive
-			narrativeTitle = paneTitleInactiveStyle.Render("   Narrative ")
+		nActive := m.focus == FocusNarrative
+		nTitle := paneTitleInactiveStyle.Render("   Narrative ")
+		if nActive {
+			nTitle = paneTitleActiveStyle.Render(" ► Narrative ")
 		}
-		narrativeContent := m.renderPaneContent(m.narrative, "Narrative")
-		narrativePane := narrativeBorder.
-			Width(streamWidth).
-			Height(narrativeHeight).
-			Render(narrativeTitle + "\n" + narrativeContent)
+		narrativePane := renderBorderedPane(nTitle,
+			m.renderPaneContent(m.narrative, "Narrative"), streamWidth, narrativeHeight, nActive)
 
-		// Activity pane
-		var activityBorder lipgloss.Style
-		var activityTitle string
-		if m.focus == FocusActivity {
-			activityBorder = activityBorderActive
-			activityTitle = paneTitleActiveStyle.Render(" ► Activity ")
-		} else {
-			activityBorder = activityBorderInactive
-			activityTitle = paneTitleInactiveStyle.Render("   Activity ")
+		aActive := m.focus == FocusActivity
+		aTitle := paneTitleInactiveStyle.Render("   Activity ")
+		if aActive {
+			aTitle = paneTitleActiveStyle.Render(" ► Activity ")
 		}
-		activityContent := m.renderPaneContent(m.activity, "Activity")
-		activityPane := activityBorder.
-			Width(streamWidth).
-			Height(activityHeight).
-			Render(activityTitle + "\n" + activityContent)
+		activityPane := renderBorderedPane(aTitle,
+			m.renderPaneContent(m.activity, "Activity"), streamWidth, activityHeight, aActive)
 
-		streamCol = lipgloss.JoinVertical(lipgloss.Left, narrativePane, activityPane)
+		streamCol = narrativePane + "\n" + activityPane
 	}
 
 	if m.showTree && !m.fullscreen {
-		var treeBorder lipgloss.Style
-		var treeTitle string
-		if m.focus == FocusTree {
-			treeBorder = treeBorderActive
-			treeTitle = paneTitleActiveStyle.Render(" ► Sessions ")
-		} else {
-			treeBorder = treeBorderInactive
-			treeTitle = paneTitleInactiveStyle.Render("   Sessions ")
+		tActive := m.focus == FocusTree
+		tTitle := paneTitleInactiveStyle.Render("   Sessions ")
+		if tActive {
+			tTitle = paneTitleActiveStyle.Render(" ► Sessions ")
 		}
-		treePane := treeBorder.
-			Width(m.treeWidth).
-			Height(contentHeight).
-			Render(treeTitle + "\n" + m.tree.View())
+		treePane := renderBorderedPane(tTitle, m.tree.View(), m.treeWidth, contentHeight, tActive)
 
 		return lipgloss.JoinHorizontal(lipgloss.Top, treePane, " ", streamCol)
 	}
@@ -757,44 +749,29 @@ func (m *Model) renderSingleLayout() string {
 	contentHeight := m.height - 4
 
 	if m.showTree {
-		var treeBorder lipgloss.Style
-		var treeTitle string
-		if m.focus == FocusTree {
-			treeBorder = treeBorderActive
-			treeTitle = paneTitleActiveStyle.Render(" ► Sessions ")
-		} else {
-			treeBorder = treeBorderInactive
-			treeTitle = paneTitleInactiveStyle.Render("   Sessions ")
+		tActive := m.focus == FocusTree
+		tTitle := paneTitleInactiveStyle.Render("   Sessions ")
+		if tActive {
+			tTitle = paneTitleActiveStyle.Render(" ► Sessions ")
 		}
-		treePane := treeBorder.
-			Width(m.treeWidth).
-			Height(contentHeight).
-			Render(treeTitle + "\n" + m.tree.View())
+		treePane := renderBorderedPane(tTitle, m.tree.View(), m.treeWidth, contentHeight, tActive)
 
-		var streamBorder lipgloss.Style
-		var streamTitle string
-		if m.focus != FocusTree {
-			streamBorder = activityBorderActive
-			streamTitle = paneTitleActiveStyle.Render(" ► Stream ")
-		} else {
-			streamBorder = activityBorderInactive
-			streamTitle = paneTitleInactiveStyle.Render("   Stream ")
+		sActive := m.focus != FocusTree
+		sTitle := paneTitleInactiveStyle.Render("   Stream ")
+		if sActive {
+			sTitle = paneTitleActiveStyle.Render(" ► Stream ")
 		}
-		content := m.renderPaneContent(m.combined, "Stream")
-		streamPane := streamBorder.
-			Width(m.width - m.treeWidth - 5).
-			Height(contentHeight).
-			Render(streamTitle + "\n" + content)
+		streamPane := renderBorderedPane(sTitle,
+			m.renderPaneContent(m.combined, "Stream"),
+			m.width-m.treeWidth-5, contentHeight, sActive)
 
 		return lipgloss.JoinHorizontal(lipgloss.Top, treePane, " ", streamPane)
 	}
 
-	streamTitle := paneTitleActiveStyle.Render(" ► Stream ")
-	content := m.renderPaneContent(m.combined, "Stream")
-	return activityBorderActive.
-		Width(m.width - 2).
-		Height(contentHeight).
-		Render(streamTitle + "\n" + content)
+	sTitle := paneTitleActiveStyle.Render(" ► Stream ")
+	return renderBorderedPane(sTitle,
+		m.renderPaneContent(m.combined, "Stream"),
+		m.width-2, contentHeight, true)
 }
 
 func (m *Model) renderSearchBar(stream *StreamView) string {

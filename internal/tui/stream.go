@@ -3,14 +3,16 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/viewport"
 	"github.com/kwhittenberger/claude-esp-plus/internal/parser"
 )
 
 const (
-	// MaxStreamItems is the maximum number of items to keep in the stream
-	MaxStreamItems = 1000
+	// MaxStreamItems is the maximum number of items to keep in the stream.
+	// Lower values keep viewport.SetContent fast (each item renders ~5 lines).
+	MaxStreamItems = 200
 	// MaxLinesPerItem is the maximum lines to display per stream item
 	MaxLinesPerItem = 50
 )
@@ -69,10 +71,12 @@ type StreamView struct {
 	// Dirty flag for deferred rendering
 	dirty bool
 
-	// Incremental rendering cache
-	renderedContent strings.Builder // accumulated rendered output
-	renderedCount   int             // how many items have been rendered into the cache
-	needsFullRebuild bool          // forces full re-render (on filter change, search, etc.)
+	// Per-item rendered string cache. Parallel to items[].
+	// When items are evicted, their rendered strings are evicted too.
+	renderedItems    []string  // one rendered string per item
+	needsFullRebuild bool     // forces full re-render (on filter change, search, etc.)
+	lastViewportSync time.Time // throttle viewport.SetContent calls
+	viewportStale    bool     // cache has content not yet pushed to viewport
 }
 
 // NewStreamView creates a new stream view with a filter function
@@ -99,7 +103,7 @@ func (s *StreamView) SetGlamourRenderer(fn func(string, int) string) {
 	s.glamourFn = fn
 	s.useGlamour = fn != nil
 	s.needsFullRebuild = true
-	s.updateContent()
+	s.updateAndSync()
 }
 
 // SetSize updates dimensions
@@ -111,7 +115,7 @@ func (s *StreamView) SetSize(width, height int) {
 	s.height = height
 	s.viewport.Width = width - 2 // account for border
 	s.viewport.Height = height - 2
-	s.updateContent()
+	s.updateAndSync()
 }
 
 // AddItem adds a new item to the stream. Does NOT re-render immediately;
@@ -131,18 +135,48 @@ func (s *StreamView) AddItem(item parser.StreamItem) {
 	}
 
 	s.items = append(s.items, item)
+	s.renderedItems = append(s.renderedItems, "") // placeholder, rendered on flush
 	// Keep last MaxStreamItems items to prevent memory issues
 	if len(s.items) > MaxStreamItems {
 		s.items = s.items[len(s.items)-MaxStreamItems:]
+		s.renderedItems = s.renderedItems[len(s.renderedItems)-MaxStreamItems:]
 	}
 	s.dirty = true
 }
 
-// FlushIfDirty re-renders viewport content if items have been added since last flush.
+// FlushIfDirty re-renders new items into the cache and periodically syncs to viewport.
+// Called once per tick (~100ms). Viewport sync is throttled to every 500ms.
 func (s *StreamView) FlushIfDirty() {
 	if s.dirty {
 		s.dirty = false
-		s.updateContent()
+		s.updateContent() // renders into cache only
+	}
+
+	if !s.viewportStale {
+		return
+	}
+
+	if !s.autoScroll {
+		// User is reading — don't touch viewport
+		return
+	}
+
+	// Throttle: only push to viewport every 500ms
+	now := time.Now()
+	if now.Sub(s.lastViewportSync) < 500*time.Millisecond {
+		return
+	}
+	s.syncViewport()
+	s.viewport.GotoBottom()
+}
+
+// updateAndSync renders into cache and immediately pushes to viewport.
+// Used for user-initiated changes (filters, toggles) that need instant feedback.
+func (s *StreamView) updateAndSync() {
+	s.updateContent()
+	s.syncViewport()
+	if s.autoScroll {
+		s.viewport.GotoBottom()
 	}
 }
 
@@ -150,33 +184,53 @@ func (s *StreamView) FlushIfDirty() {
 func (s *StreamView) SetEnabledFilters(filters []EnabledFilter) {
 	s.enabledFilters = filters
 	s.needsFullRebuild = true
-	s.updateContent()
+	s.updateAndSync()
 }
 
 // ToggleThinking toggles thinking visibility
 func (s *StreamView) ToggleThinking() {
 	s.showThinking = !s.showThinking
 	s.needsFullRebuild = true
-	s.updateContent()
+	s.updateAndSync()
 }
 
 // ToggleToolInput toggles tool input visibility
 func (s *StreamView) ToggleToolInput() {
 	s.showToolInput = !s.showToolInput
 	s.needsFullRebuild = true
-	s.updateContent()
+	s.updateAndSync()
 }
 
 // ToggleToolOutput toggles tool output visibility
 func (s *StreamView) ToggleToolOutput() {
 	s.showToolOutput = !s.showToolOutput
 	s.needsFullRebuild = true
+	s.updateAndSync()
+}
+
+// syncViewport forces the viewport to catch up with the rendered cache
+func (s *StreamView) syncViewport() {
+	s.viewport.SetContent(s.buildViewportContent())
+	s.lastViewportSync = time.Now()
+	s.viewportStale = false
+}
+
+// SyncNow forces an immediate viewport sync (for testing or explicit user action)
+func (s *StreamView) SyncNow() {
 	s.updateContent()
+	s.syncViewport()
+	if s.autoScroll {
+		s.viewport.GotoBottom()
+	}
 }
 
 // ToggleAutoScroll toggles auto-scroll
 func (s *StreamView) ToggleAutoScroll() {
 	s.autoScroll = !s.autoScroll
+	if s.autoScroll {
+		s.syncViewport()
+		s.viewport.GotoBottom()
+	}
 }
 
 // ScrollUp scrolls the viewport up
@@ -187,6 +241,7 @@ func (s *StreamView) ScrollUp(lines int) {
 
 // ScrollDown scrolls the viewport down
 func (s *StreamView) ScrollDown(lines int) {
+	s.syncViewport() // make sure we have latest content when scrolling down
 	s.viewport.ScrollDown(lines)
 }
 
@@ -227,7 +282,7 @@ func (s *StreamView) ExitSearch() {
 	s.searchMatches = nil
 	s.searchCursor = 0
 	s.needsFullRebuild = true
-	s.updateContent()
+	s.updateAndSync()
 }
 
 // IsSearchMode returns whether search is active
@@ -245,7 +300,7 @@ func (s *StreamView) SetSearchQuery(q string) {
 	s.searchQuery = q
 	s.recomputeSearchMatches()
 	s.needsFullRebuild = true
-	s.updateContent()
+	s.updateAndSync()
 }
 
 // SearchMatchCount returns the number of matches
@@ -265,7 +320,7 @@ func (s *StreamView) NextMatch() {
 	}
 	s.searchCursor = (s.searchCursor + 1) % len(s.searchMatches)
 	s.needsFullRebuild = true
-	s.updateContent()
+	s.updateAndSync()
 }
 
 // PrevMatch jumps to the previous search match
@@ -275,7 +330,7 @@ func (s *StreamView) PrevMatch() {
 	}
 	s.searchCursor = (s.searchCursor - 1 + len(s.searchMatches)) % len(s.searchMatches)
 	s.needsFullRebuild = true
-	s.updateContent()
+	s.updateAndSync()
 }
 
 func (s *StreamView) recomputeSearchMatches() {
@@ -310,7 +365,7 @@ func (s *StreamView) ToggleBookmark(itemIndex int) {
 		s.bookmarks[itemIndex] = true
 	}
 	s.needsFullRebuild = true
-	s.updateContent()
+	s.updateAndSync()
 }
 
 // GetBookmarks returns sorted list of bookmarked item indices
@@ -389,30 +444,37 @@ func (s *StreamView) updateContent() {
 		contentWidth = 1
 	}
 
-	searchActive := s.searchMode && s.searchQuery != ""
-
-	// Full rebuild needed when filters, search, or bookmarks change
+	// Full rebuild: clear all rendered strings so they get re-rendered below
 	if s.needsFullRebuild {
-		s.renderedContent.Reset()
-		s.renderedCount = 0
+		for i := range s.renderedItems {
+			s.renderedItems[i] = ""
+		}
 		s.needsFullRebuild = false
 	}
 
-	// Only render items we haven't rendered yet (incremental)
-	for i := s.renderedCount; i < len(s.items); i++ {
-		item := s.items[i]
+	searchActive := s.searchMode && s.searchQuery != ""
+
+	// Render any items that don't have a cached rendered string
+	for i, item := range s.items {
+		if s.renderedItems[i] != "" {
+			continue // already rendered
+		}
+
 		if !s.isItemVisible(item) {
+			s.renderedItems[i] = " " // space = invisible but not empty (won't re-render)
 			continue
 		}
 
+		var b strings.Builder
+
 		// Bookmark gutter
 		if s.bookmarks[i] {
-			s.renderedContent.WriteString(bookmarkGutterStyle.Render("▎"))
+			b.WriteString(bookmarkGutterStyle.Render("▎"))
 		}
 
 		rendered := s.renderItem(item, contentWidth)
 
-		// Search highlighting (only during full rebuilds when search is active)
+		// Search highlighting
 		if searchActive {
 			currentMatchIdx := -1
 			if len(s.searchMatches) > 0 {
@@ -430,15 +492,24 @@ func (s *StreamView) updateContent() {
 			}
 		}
 
-		s.renderedContent.WriteString(rendered)
-		s.renderedContent.WriteString("\n")
+		b.WriteString(rendered)
+		s.renderedItems[i] = b.String()
 	}
-	s.renderedCount = len(s.items)
 
-	s.viewport.SetContent(s.renderedContent.String())
-	if s.autoScroll {
-		s.viewport.GotoBottom()
+	s.viewportStale = true
+}
+
+// buildViewportContent joins visible rendered items into a single string for the viewport
+func (s *StreamView) buildViewportContent() string {
+	var b strings.Builder
+	for _, r := range s.renderedItems {
+		if r == " " {
+			continue // invisible item
+		}
+		b.WriteString(r)
+		b.WriteString("\n")
 	}
+	return b.String()
 }
 
 func (s *StreamView) isItemEnabled(item parser.StreamItem) bool {
